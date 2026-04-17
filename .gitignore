@@ -1,18 +1,38 @@
 # Python
-venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.venv
+venv/
+ENV/
+env/
 .env
 
-# Node
-node_modules/
-dist/
-dist-ssr/
-*.local
+# Database
+*.db
+*.sqlite3
+
+# Temp files
+backend/temp/
+frontend/dist/
+frontend/node_modules/
+
+# Logs
+*.log
+pip-log.txt
+syslog
+
+# OS
+.DS_Store
+Thumbs.db
 
 # Editor
 .vscode/
 .idea/
+*.swp
+*.swo
 
-# Large files
-*.dll
+# Project specific
+.python-version
+node_modules/
+dist/
