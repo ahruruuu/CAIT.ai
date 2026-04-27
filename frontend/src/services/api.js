@@ -1,5 +1,14 @@
 const API_BASE = 'http://localhost:8000/api';
 
+const parseJsonResponse = async (res, fallbackMessage) => {
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(data?.error || fallbackMessage);
+  }
+
+  return data;
+};
+
 export const api = {
   getConversations: async () => {
     const res = await fetch(`${API_BASE}/conversations`);
@@ -12,7 +21,7 @@ export const api = {
     fd.append("language", language);
     fd.append("traveler_language", travelerLanguage);
     const res = await fetch(`${API_BASE}/conversations`, { method: 'POST', body: fd });
-    return await res.json();
+    return parseJsonResponse(res, 'Failed to create conversation');
   },
 
   deleteConversation: async (id) => {
@@ -50,5 +59,25 @@ export const api = {
     });
     if (!res.ok) throw new Error("TTS failed");
     return await res.blob();
+  },
+
+  getTutorToken: async (conversationId) => {
+    const res = await fetch(`${API_BASE}/tutor/token?conversation_id=${conversationId}`);
+    if (!res.ok) throw new Error('Failed to get token');
+    return await res.json();
+  },
+
+  translateOnly: async (text, sourceLang, targetLang) => {
+    const fd = new URLSearchParams();
+    fd.append("text", text);
+    fd.append("source_lang", sourceLang);
+    fd.append("target_lang", targetLang);
+    const res = await fetch(`${API_BASE}/translate`, {
+      method: 'POST',
+      body: fd,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+    });
+    if (!res.ok) throw new Error("Live translate failed");
+    return await res.json();
   }
 };

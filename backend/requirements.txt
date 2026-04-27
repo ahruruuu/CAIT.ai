@@ -2,5 +2,12 @@ fastapi
 uvicorn
 python-multipart
 openai-whisper
-googletrans==4.0.0-rc1
+deep-translator
 gTTS
+sqlalchemy
+python-dotenv
+livekit-api
+livekit-agents
+livekit-plugins-openai
+livekit-plugins-silero
+

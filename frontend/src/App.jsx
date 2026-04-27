@@ -5,6 +5,7 @@ import './styles/index.css';
 
 // Components
 import ErrorBoundary from './components/ErrorBoundary';
+import TutorPanel from './components/TutorPanel';
 
 // Constants
 import { COUNTRY_DATA, ALL_LANGUAGES, getLayoutConfig } from './constants/languages';
@@ -32,6 +33,17 @@ function App() {
   const [playingMsgId, setPlayingMsgId] = useState(null);
   const [convToDelete, setConvToDelete] = useState(null);
 
+  // AI Tutor States
+  const [isTutorMode, setIsTutorMode] = useState(false);
+  const [tutorToken, setTutorToken] = useState(null);
+  const [tutorUrl, setTutorUrl] = useState(null);
+  const [selectedMessageForTutor, setSelectedMessageForTutor] = useState(null);
+
+  // Live speech preview states
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [liveTranslation, setLiveTranslation] = useState('');
+  const [isLiveTranslating, setIsLiveTranslating] = useState(false);
+
   // Keyboard States
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [layoutName, setLayoutName] = useState("default");
@@ -41,19 +53,44 @@ function App() {
   const mediaRecorder = useRef(null);
   const audioChunks = useRef([]);
   const audioObj = useRef(null);
+  const speechRecognizer = useRef(null);
+  const liveTranslateTimer = useRef(null);
+
+  const liveTranscriptRef = useRef('');
+  const silenceTimerRef = useRef(null);
+  const isRecordingRef = useRef(false);
+
+  const stopRecording = () => {
+    if (isRecordingRef.current) {
+      mediaRecorder.current?.stop();
+      speechRecognizer.current?.stop();
+      clearTimeout(liveTranslateTimer.current);
+      clearTimeout(silenceTimerRef.current);
+      setIsRecording(false);
+      isRecordingRef.current = false;
+    }
+  };
 
   // Initial Load
   useEffect(() => {
     loadConversations();
+    return () => {
+      stopRecording();
+      if (audioObj.current) audioObj.current.pause();
+    };
   }, []);
 
   // Conversation Switch
   useEffect(() => {
     if (activeChat) {
+      stopRecording();
       loadMessages(activeChat.id);
       setCurrentTurn('traveler');
       setShowKeyboard(false);
       setInputText('');
+      setIsTutorMode(false);
+      setTutorToken(null);
+      setSelectedMessageForTutor(null);
     }
   }, [activeChat]);
 
@@ -75,7 +112,7 @@ function App() {
   // Auto Scroll
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, showKeyboard, isTranslating]);
+  }, [messages, showKeyboard, isTranslating, liveTranscript]);
 
   // Helper Methods
   const getLanguageNativeName = (countryCode, langCode) => {
@@ -116,10 +153,11 @@ function App() {
   const handleStartChat = async () => {
     try {
       const newChat = await api.createConversation(selCountry, selLang, selTravelerLang);
-      setConversations([newChat, ...conversations]);
+      setConversations(prev => [newChat, ...prev]);
       setActiveChat(newChat);
     } catch (e) {
       console.error(e);
+      alert(e.message || 'Unable to start the conversation. Check that the backend is running.');
     }
   };
 
@@ -177,13 +215,97 @@ function App() {
     }
   };
 
+  const doLiveTranslate = async (text) => {
+    if (!text.trim() || !activeChat) return;
+    setIsLiveTranslating(true);
+    try {
+      const sourceLang = currentTurn === 'traveler' ? (activeChat.traveler_language || 'en') : activeChat.language;
+      const targetLang = currentTurn === 'traveler' ? activeChat.language : (activeChat.traveler_language || 'en');
+      const result = await api.translateOnly(text, sourceLang, targetLang);
+      setLiveTranslation(result.translated || '');
+    } catch (e) {
+      // Silently fail — live preview is best-effort
+    } finally {
+      setIsLiveTranslating(false);
+    }
+  };
+
+  const sendDetectedText = async (text) => {
+    setIsTranslating(true);
+    try {
+      const payload = {
+        conversation_id: activeChat.id,
+        text: text,
+        sender: currentTurn,
+        source_lang: currentTurn === 'traveler' ? (activeChat.traveler_language || 'en') : activeChat.language,
+        target_lang: currentTurn === 'traveler' ? activeChat.language : (activeChat.traveler_language || 'en')
+      };
+
+      const newMsg = await api.translateMessage(payload);
+      setMessages(prev => [...prev, newMsg]);
+      playVoice(newMsg.translated_text, payload.target_lang, newMsg.id);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsTranslating(false);
+      setLiveTranscript('');
+      setLiveTranslation('');
+      liveTranscriptRef.current = '';
+    }
+  };
+
   const toggleRecording = async () => {
-    if (isRecording) {
-      mediaRecorder.current?.stop();
-      setIsRecording(false);
+    if (isRecordingRef.current) {
+      stopRecording();
       return;
     }
     setShowKeyboard(false);
+    setLiveTranscript('');
+    setLiveTranslation('');
+    liveTranscriptRef.current = '';
+
+    // Start live speech recognition (best-effort, not all browsers support it)
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SpeechRecognition && activeChat) {
+      const sourceLang = currentTurn === 'traveler' ? (activeChat.traveler_language || 'en') : activeChat.language;
+      const recognizer = new SpeechRecognition();
+      recognizer.lang = sourceLang;
+      recognizer.continuous = true;
+      recognizer.interimResults = true;
+
+      recognizer.onresult = (event) => {
+        let interim = '';
+        let final = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const t = event.results[i][0].transcript;
+          if (event.results[i].isFinal) final += t;
+          else interim += t;
+        }
+        const combined = (final + interim).trim();
+        setLiveTranscript(combined);
+        liveTranscriptRef.current = combined;
+
+        // Debounce translate so we don't hammer the backend
+        clearTimeout(liveTranslateTimer.current);
+        liveTranslateTimer.current = setTimeout(() => {
+          if (combined) doLiveTranslate(combined);
+        }, 600);
+
+        // Reset silence timeout AFTER they started speaking
+        if (combined) {
+          clearTimeout(silenceTimerRef.current);
+          silenceTimerRef.current = setTimeout(() => {
+            if (isRecordingRef.current) {
+              stopRecording();
+            }
+          }, 2000);
+        }
+      };
+
+      recognizer.onerror = () => {}; // Silently ignore errors
+      recognizer.start();
+      speechRecognizer.current = recognizer;
+    }
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -193,11 +315,20 @@ function App() {
       mediaRecorder.current.onstop = async () => {
         const audioBlob = new Blob(audioChunks.current, { type: 'audio/webm' });
         mediaRecorder.current.stream.getTracks().forEach(track => track.stop());
-        processSpeech(audioBlob);
+        
+        if (liveTranscriptRef.current) {
+          sendDetectedText(liveTranscriptRef.current);
+        } else {
+          setLiveTranscript('');
+          setLiveTranslation('');
+          processSpeech(audioBlob);
+        }
       };
       mediaRecorder.current.start();
       setIsRecording(true);
+      isRecordingRef.current = true;
     } catch (err) {
+      speechRecognizer.current?.stop();
       alert("Microphone access denied.");
     }
   };
@@ -219,6 +350,32 @@ function App() {
       console.error(e);
     } finally {
       setIsTranslating(false);
+    }
+  };
+
+  const toggleTutorMode = async () => {
+    if (isTutorMode) {
+      setIsTutorMode(false);
+      setTutorToken(null);
+      setSelectedMessageForTutor(null);
+    } else {
+      try {
+        const data = await api.getTutorToken(activeChat.id);
+        setTutorToken(data.token);
+        setTutorUrl(data.url);
+        setIsTutorMode(true);
+      } catch (e) {
+        console.error("Failed to start AI Tutor", e);
+        alert("Could not connect to AI Tutor. Check backend logs.");
+      }
+    }
+  };
+
+  const handleMessageClick = (msg) => {
+    if (isTutorMode) {
+      setSelectedMessageForTutor(msg);
+      // Small timeout to reset so it triggers useEffect in TutorPanel again if clicking same msg
+      setTimeout(() => setSelectedMessageForTutor(null), 100);
     }
   };
 
@@ -303,6 +460,10 @@ function App() {
                 <span className="chat-title">Conversation in {getCountryName(activeChat.country)}</span>
                 <span className="chat-subtitle">Target: {getLanguageNativeName(activeChat.country, activeChat.language)}</span>
               </div>
+              <div className="mode-toggles">
+                <button className={`mode-btn ${!isTutorMode ? 'active' : ''}`} onClick={() => isTutorMode && toggleTutorMode()}>Translate Mode</button>
+                <button className={`mode-btn tutor ${isTutorMode ? 'active' : ''}`} onClick={() => !isTutorMode && toggleTutorMode()}>AI Tutor CAIT</button>
+              </div>
             </div>
 
             <div className="messages-container" onClick={() => setShowKeyboard(false)}>
@@ -310,7 +471,7 @@ function App() {
                 const isTraveler = msg.sender === 'traveler';
                 const targetVoiceLang = isTraveler ? activeChat.language : (activeChat.traveler_language || 'en');
                 return (
-                  <div key={msg.id} className={`message-wrapper ${isTraveler ? 'traveler' : 'local'}`}>
+                  <div key={msg.id} className={`message-wrapper ${isTraveler ? 'traveler' : 'local'} ${isTutorMode ? 'clickable-msg' : ''}`} onClick={() => handleMessageClick(msg)}>
                     <div className="bubble">
                       <div className="sender-name">{isTraveler ? 'You' : 'Local Speaker'}</div>
                       <div className="msg-text-main">{msg.original_text}</div>
@@ -322,7 +483,29 @@ function App() {
                   </div>
                 );
               })}
-              {isTranslating && <div className="message-wrapper"><div className="loader-small" /></div>}
+              {/* Live speech preview bubble */}
+              {(isRecording || isTranslating) && (liveTranscript || liveTranslation) && (
+                <div className={`message-wrapper ${currentTurn}`}>
+                  <div className="bubble live-preview-bubble">
+                    <div className="sender-name live-label">
+                      <span className="live-dot" />
+                      LIVE
+                    </div>
+                    <div className="msg-text-main live-transcript">
+                      {liveTranscript || <span className="listening-dots"><span>.</span><span>.</span><span>.</span></span>}
+                    </div>
+                    {(liveTranslation || isLiveTranslating) && (
+                      <div className="msg-text-sub">
+                        {isLiveTranslating && !liveTranslation
+                          ? <span className="listening-dots"><span>.</span><span>.</span><span>.</span></span>
+                          : liveTranslation
+                        }
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+              {isTranslating && !liveTranscript && <div className="message-wrapper"><div className="loader-small" /></div>}
               <div ref={messagesEndRef} />
             </div>
 
@@ -346,9 +529,9 @@ function App() {
                 </div>
               )}
               <div className="turn-indicator-bar">
-                <button className={`turn-btn ${currentTurn === 'traveler' ? 'active' : ''}`} onClick={() => setCurrentTurn('traveler')}>Your Turn</button>
+                <button className={`turn-btn traveler ${currentTurn === 'traveler' ? 'active' : ''}`} onClick={() => setCurrentTurn('traveler')}>Your Turn</button>
                 <button className="switch-arrows-btn" onClick={() => setCurrentTurn(t => t === 'traveler' ? 'local' : 'traveler')}><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z" /></svg></button>
-                <button className={`turn-btn ${currentTurn === 'local' ? 'active' : ''}`} onClick={() => setCurrentTurn('local')}>Local Speaker</button>
+                <button className={`turn-btn local ${currentTurn === 'local' ? 'active' : ''}`} onClick={() => setCurrentTurn('local')}>Local Speaker</button>
               </div>
               <div className="chat-input-area">
                 <input
@@ -364,6 +547,21 @@ function App() {
           </>
         )}
       </div>
+
+      {isTutorMode && (
+        <TutorPanel
+          token={tutorToken}
+          serverUrl={tutorUrl}
+          messageToAnalyze={selectedMessageForTutor}
+          tutorContext={{
+            countryName: activeChat ? getCountryName(activeChat.country) : '',
+            targetLanguageName: activeChat ? getLanguageNativeName(activeChat.country, activeChat.language) : '',
+            travelerLanguageName: activeChat ? getLanguageNativeNameByCode(activeChat.traveler_language || 'en') : '',
+            targetLangCode: activeChat?.language || 'en',
+          }}
+          onClose={toggleTutorMode}
+        />
+      )}
 
       {/* Modals */}
       {convToDelete && (
